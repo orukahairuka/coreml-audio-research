@@ -12,12 +12,32 @@ final class SynthesisViewModel {
     var isProcessing: Bool = false
     var progress: Double = 0
     var errorMessage: String?
+    /// 合成の構成。A / B / C は正式評価と同じ設定で、`.custom` のときだけ下の 3 つの選択を使う
+    var selectedPreset: SynthesisPreset = .b
+    /// カスタム構成の精度
     var selectedPrecision: ModelPrecision = .float16
     /// 計算デバイスの設定。3 モデル同じ指定の 4 種類と、HiFi-GAN だけ CPU にする設定（条件 C）から選ぶ
     var selectedComputeUnit: AppComputeSetting = .cpuAndGPU
     /// HiFi-GAN 入力 shape バリアント。本番デフォルトは `.fixed262` (実機テストで全 computeUnits 安定)。
     /// 他の RangeDim 系は研究用に残してあり、UI から切り替えられる。
     var selectedShapeMode: ShapeModeOption = .fixed262
+
+    /// 今の選択で合成に使う設定
+    var currentSetting: PipelineSetting {
+        if let setting = selectedPreset.setting { return setting }
+        return PipelineSetting(
+            precision: selectedPrecision,
+            encoderUnit: selectedComputeUnit.encoderDecoderUnit,
+            decoderUnit: selectedComputeUnit.encoderDecoderUnit,
+            hifiganUnit: selectedComputeUnit.hifiganUnit,
+            shapeMode: selectedShapeMode,
+            padDecoderInput: false,
+            waveformPreprocess: .trimAndFade
+        )
+    }
+
+    /// 直近の合成に使った構成（結果の表示に使う）
+    private(set) var resultPreset: SynthesisPreset?
 
     var canPlay: Bool { synthesisResult != nil && !isProcessing }
     private(set) var isPlaying: Bool = false
@@ -136,14 +156,19 @@ final class SynthesisViewModel {
 
     // MARK: - Synthesis Actions
 
-    /// 現在の選択（精度・Compute Units・shape mode）でモデルを読み込む。
+    /// 現在の選択（構成）でモデルを読み込む。
     /// `runSynthesis()` の先頭と同じ `loadModels` を呼ぶので、読み込み済みなら何もしない
     func loadModelsForCurrentSelection() throws {
+        try loadModels(for: currentSetting)
+    }
+
+    private func loadModels(for setting: PipelineSetting) throws {
         try synthesizer.loadModels(
-            precision: selectedPrecision,
-            computeUnits: selectedComputeUnit.encoderDecoderUnit.mlComputeUnits,
-            hifiganComputeUnits: selectedComputeUnit.hifiganUnit.mlComputeUnits,
-            shapeMode: selectedShapeMode
+            precision: setting.precision,
+            computeUnits: setting.encoderUnit.mlComputeUnits,
+            decoderComputeUnits: setting.decoderUnit.mlComputeUnits,
+            hifiganComputeUnits: setting.hifiganUnit.mlComputeUnits,
+            shapeMode: setting.shapeMode
         )
     }
 
@@ -152,26 +177,26 @@ final class SynthesisViewModel {
         responseProbe?.mark(.entry)
         errorMessage = nil
         synthesisResult = nil
+        resultPreset = nil
         isProcessing = true
         progress = 0
         defer { isProcessing = false }
 
+        let preset = selectedPreset
+        let setting = currentSetting
+
         // 未生成バリアントはここで弾く (ロード失敗より早く UI に伝える)
-        if !selectedShapeMode.isAvailable(for: selectedPrecision) {
-            errorMessage = "\(selectedPrecision.rawValue) + \(selectedShapeMode.displayName) のモデルは生成されていません"
+        if !setting.shapeMode.isAvailable(for: setting.precision) {
+            errorMessage = "\(setting.precision.rawValue) + \(setting.shapeMode.displayName) のモデルは生成されていません"
             status = "エラー"
             return
         }
 
         do {
-            try synthesizer.loadModels(
-                precision: selectedPrecision,
-                computeUnits: selectedComputeUnit.encoderDecoderUnit.mlComputeUnits,
-                hifiganComputeUnits: selectedComputeUnit.hifiganUnit.mlComputeUnits,
-                shapeMode: selectedShapeMode
-            )
+            status = "モデル読み込み中..."
+            try loadModels(for: setting)
             responseProbe?.mark(.a)
-            status = "モデルロード完了 (\(selectedPrecision.rawValue), \(selectedShapeMode.displayName), \(selectedComputeUnit.displayName))"
+            status = "モデルロード完了 (構成 \(preset.shortName))"
 
             let inputURL: URL
             switch audioSource {
@@ -191,9 +216,12 @@ final class SynthesisViewModel {
 
             let result = try await synthesizer.synthesize(
                 inputURL: inputURL,
-                precision: selectedPrecision,
-                computeUnit: selectedComputeUnit.encoderDecoderUnit,
-                hifiganComputeUnit: selectedComputeUnit.hifiganUnit,
+                precision: setting.precision,
+                computeUnit: setting.encoderUnit,
+                decoderComputeUnit: setting.decoderUnit,
+                hifiganComputeUnit: setting.hifiganUnit,
+                padDecoderInput: setting.padDecoderInput,
+                waveformPreprocess: setting.waveformPreprocess,
                 optimizations: synthesisOptimizations,
                 onProgress: { [weak self] (statusText: String, progressValue: Double) in
                     self?.status = statusText
@@ -204,6 +232,7 @@ final class SynthesisViewModel {
 
             responseProbe?.mark(.b)
             synthesisResult = result
+            resultPreset = preset
             saveMelArtifacts(result: result)
             saveTimingArtifact(result: result)
             responseProbe?.mark(.c)
