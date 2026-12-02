@@ -20,9 +20,12 @@ final class AudioRecorder: NSObject, AVAudioRecorderDelegate {
     func startRecording() throws {
         guard !isRecording else { return }
 
+        // macOS には AVAudioSession がない（マイクの許可はサンドボックスの audio-input で得る）
+        #if os(iOS)
         let session = AVAudioSession.sharedInstance()
         try session.setCategory(.record, mode: .default)
         try session.setActive(true)
+        #endif
 
         let url = Self.newRecordingURL()
         try Self.ensureRecordingsDirectory()
@@ -62,9 +65,11 @@ final class AudioRecorder: NSObject, AVAudioRecorderDelegate {
         timer = nil
         isRecording = false
 
+        #if os(iOS)
         let session = AVAudioSession.sharedInstance()
         try? session.setCategory(.playback, mode: .default)
         try? session.setActive(true)
+        #endif
 
         if flag {
             onRecordingFinished?(recorder.url)
