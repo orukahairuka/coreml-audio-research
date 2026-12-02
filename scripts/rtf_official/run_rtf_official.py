@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""iPhone 17 Pro での正式 RTF 測定を実行する（アプリの RTFBenchRunner を起動する）
+"""iPhone 17 Pro（または Mac）での正式 RTF 測定を実行する（アプリの RTFBenchRunner を起動する）
 
 設計
   - 入力: eval/fad/data/formal_inputs/m-00/ の 100 件（22050 Hz float32 wav、FP32/FP16/INT8 で同じ入力・同じ T）
@@ -14,6 +14,10 @@
 使い方
   PronounSE/venv/bin/python scripts/rtf_official/run_rtf_official.py --device <devicectl の Identifier> \
       --study rtf_official_20261123 --push
+
+  Mac で測るとき（macOS 向けにビルドしたアプリを直接起動する。入力と記録はアプリのサンドボックス内の Documents）
+  PronounSE/venv/bin/python scripts/rtf_official/run_rtf_official.py --mac-app <CoreMLAudioApp.app> \
+      --study rtf_official_mac_20261202 --push
 """
 
 from __future__ import annotations
@@ -23,6 +27,7 @@ import csv
 import datetime as dt
 import hashlib
 import json
+import os
 import random
 import shutil
 import subprocess
@@ -34,6 +39,8 @@ from pathlib import Path
 REPO_ROOT = Path(__file__).resolve().parents[2]
 OUT_ROOT = REPO_ROOT / "metrics/rtf_official"  # 記録の置き場所（metrics/ は git の対象外）
 BUNDLE_ID = "erika.com.CoreMLAudioApp"
+# macOS 版のアプリの Documents（サンドボックスのコンテナ）
+MAC_DOCUMENTS = Path.home() / "Library/Containers" / BUNDLE_ID / "Data/Documents"
 SPEAKER = "m-00"
 
 CONFIGS = {
@@ -94,13 +101,23 @@ def record_model_hashes(path: Path, app: Path | None) -> None:
                 mc = app / f"{role}_{prec}_range1.mlmodelc"
                 out["compiled_in_app"][mc.name] = {str(p.relative_to(mc)): sha256(p) for p in sorted(mc.rglob("*")) if p.is_file()}
     if app is not None:
-        out["app_binary_sha256"] = sha256(app / "CoreMLAudioApp")
+        binary = app / "CoreMLAudioApp"
+        if not binary.exists():  # macOS 版は app が Contents/Resources で、実行ファイルは Contents/MacOS にある
+            binary = app.parent / "MacOS/CoreMLAudioApp"
+        out["app_binary_sha256"] = sha256(binary)
         out["app_path"] = str(app)
     path.write_text(json.dumps(out, ensure_ascii=False, indent=2))
 
 
-def push_inputs(device: str, inputs: Path) -> None:
+def push_inputs(device: str | None, inputs: Path) -> None:
     files = sorted((inputs / SPEAKER).glob("*.wav"))
+    if device is None:
+        dest = MAC_DOCUMENTS / "RTFInputs" / SPEAKER
+        dest.mkdir(parents=True, exist_ok=True)
+        for f in files:
+            shutil.copy2(f, dest / f.name)
+        print(f"{SPEAKER}: {len(files)} 件を Mac のコンテナに置いた", flush=True)
+        return
     for f in files:
         r = devicectl("device", "copy", "to", "--device", device, "--domain-type", "appDataContainer",
                       "--domain-identifier", BUNDLE_ID, "--source", str(f),
@@ -110,8 +127,18 @@ def push_inputs(device: str, inputs: Path) -> None:
     print(f"{SPEAKER}: {len(files)} 件を送った", flush=True)
 
 
-def pull(device: str, study: str, dest: Path) -> bool:
+def pull(device: str | None, study: str, dest: Path) -> bool:
     """端末の記録を取り出して dest に重ねる（起動ごとのファイルなので、既存のファイルは同じ起動のものだけが伸びる）"""
+    if device is None:
+        src = MAC_DOCUMENTS / "Result/rtf_official" / study
+        if not src.is_dir():
+            print(f"記録がない: {src}", flush=True)
+            return False
+        dest.mkdir(parents=True, exist_ok=True)
+        for p in src.rglob("*"):
+            if p.is_file():
+                shutil.copy2(p, dest / p.name)
+        return True
     with tempfile.TemporaryDirectory() as tmp:
         r = devicectl("device", "copy", "from", "--device", device, "--domain-type", "appDataContainer",
                       "--domain-identifier", BUNDLE_ID, "--source", f"Documents/Result/rtf_official/{study}",
@@ -146,7 +173,9 @@ def remaining_names(step: dict, device_dir: Path, repeats: int) -> list[str]:
 
 def main() -> int:
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    ap.add_argument("--device", required=True)
+    target = ap.add_mutually_exclusive_group(required=True)
+    target.add_argument("--device", help="iPhone の devicectl の Identifier")
+    target.add_argument("--mac-app", type=Path, help="Mac で測るときの macOS 版アプリ（.app）")
     ap.add_argument("--study", required=True)
     ap.add_argument("--inputs", type=Path, default=REPO_ROOT / "eval/fad/data/formal_inputs")
     ap.add_argument("--push", action="store_true")
@@ -174,6 +203,8 @@ def main() -> int:
         plan["rest_s"] = args.rest
         plan["thermal_wait_limit_s"] = args.thermal_wait
         plan_path.write_text(json.dumps(plan, ensure_ascii=False, indent=2))
+    if args.mac_app is not None:
+        args.app = args.mac_app / "Contents/Resources"  # コンパイル済みモデルの置き場所
     if not (study_dir / "model_hashes.json").exists():
         record_model_hashes(study_dir / "model_hashes.json", args.app)
     sessions = study_dir / "sessions.jsonl"
@@ -218,10 +249,16 @@ def main() -> int:
             console = study_dir / "console" / f"{launch}.log"
             console.parent.mkdir(exist_ok=True)
             started = time.monotonic()
+            if args.mac_app is not None:
+                # 実行ファイルを直接起動する（環境変数がそのまま渡り、標準出力がそのままログになる）
+                command = [str(args.mac_app / "Contents/MacOS/CoreMLAudioApp")]
+                proc_env = {**os.environ, **env}
+            else:
+                command = ["xcrun", "devicectl", "device", "process", "launch", "--device", args.device,
+                           "--console", "--terminate-existing", "--environment-variables", json.dumps(env), BUNDLE_ID]
+                proc_env = None
             with open(console, "w") as out:
-                proc = subprocess.Popen(["xcrun", "devicectl", "device", "process", "launch", "--device", args.device,
-                                         "--console", "--terminate-existing", "--environment-variables",
-                                         json.dumps(env), BUNDLE_ID], stdout=out, stderr=subprocess.STDOUT)
+                proc = subprocess.Popen(command, stdout=out, stderr=subprocess.STDOUT, env=proc_env)
                 try:
                     proc.wait(timeout=args.timeout)
                 except subprocess.TimeoutExpired:
