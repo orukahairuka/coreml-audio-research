@@ -10,7 +10,12 @@ struct DebugStatsView: View {
             VStack(alignment: .leading, spacing: 12) {
 
                 Button(action: {
+                    #if os(iOS)
                     UIPasteboard.general.string = buildCopyText()
+                    #else
+                    NSPasteboard.general.clearContents()
+                    NSPasteboard.general.setString(buildCopyText(), forType: .string)
+                    #endif
                     copied = true
                     DispatchQueue.main.asyncAfter(deadline: .now() + 2) { copied = false }
                 }, label: {
