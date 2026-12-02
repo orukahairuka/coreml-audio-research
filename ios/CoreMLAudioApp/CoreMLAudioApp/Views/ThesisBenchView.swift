@@ -1,5 +1,4 @@
 import SwiftUI
-import UIKit
 
 /// 卒論第4章の計測モードで起動したときの画面
 ///
@@ -13,7 +12,7 @@ struct ThesisBenchView: View {
             .font(.headline)
             .padding()
             .task({
-                UIApplication.shared.isIdleTimerDisabled = true
+                DeviceInfo.preventSleep(reason: "卒論第4章の計測")
                 let code = await ThesisBenchRunner.runFromEnvironment()
                 message = "計測終了 (\(code))"
                 exit(code)

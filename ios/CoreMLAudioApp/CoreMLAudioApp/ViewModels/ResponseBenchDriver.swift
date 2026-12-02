@@ -1,5 +1,4 @@
 import Foundation
-import UIKit
 
 /// 通常操作の応答時間の計測モードで、画面の「合成」と同じ `SynthesisViewModel.runSynthesis()` を繰り返し呼ぶ
 ///
@@ -29,7 +28,7 @@ enum ResponseBenchDriver {
     /// 計測を最後まで行い、プロセスの終了コードを返す
     static func run(viewModel: SynthesisViewModel) async -> Int32 {
         log("RESPONSE_BENCH_START")
-        UIApplication.shared.isIdleTimerDisabled = true
+        DeviceInfo.preventSleep(reason: "応答時間の計測")
         do {
             let config = try ResponseBenchConfig.fromEnvironment()
             try FileManager.default.createDirectory(at: config.sessionDirectory, withIntermediateDirectories: true)

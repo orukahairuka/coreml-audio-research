@@ -1,6 +1,5 @@
 import CoreML
 import Foundation
-import UIKit
 
 /// 正式 RTF 測定モード（起動時の環境変数 `CMLA_RTF_BENCH=1`）
 ///
@@ -124,7 +123,7 @@ enum RTFBenchRunner {
     static func run(config: Config) async throws -> (ok: Int, errors: Int) {
         let fm = FileManager.default
         try fm.createDirectory(at: config.directory, withIntermediateDirectories: true)
-        UIDevice.current.isBatteryMonitoringEnabled = true
+        DeviceInfo.enableBatteryMonitoring()
         let iterURL = config.directory.appendingPathComponent("iter_\(config.launch).csv")
         let launchURL = config.directory.appendingPathComponent("launch_\(config.launch).json")
         guard !fm.fileExists(atPath: iterURL.path) else { throw RunError.launchExists(config.launch) }
@@ -171,9 +170,9 @@ enum RTFBenchRunner {
             "thermal_state_after_wait": thermalName(thermalAfterWait),
             "thermal_wait_limit_s": config.thermalWaitSeconds,
             "load_ms": loadMs, "footprint_after_load_mb": FormalEvalRunner.footprintMB(),
-            "battery_level": UIDevice.current.batteryLevel, "battery_state": batteryName(UIDevice.current.batteryState),
+            "battery_level": DeviceInfo.batteryLevel, "battery_state": DeviceInfo.batteryStateName,
             "low_power_mode": ProcessInfo.processInfo.isLowPowerModeEnabled,
-            "device": ["model": hardwareModel(), "system": "\(UIDevice.current.systemName) \(UIDevice.current.systemVersion)"],
+            "device": ["model": DeviceInfo.hardwareModel(), "system": DeviceInfo.systemDescription],
             "timing_scope": "rtf_wall_ms = EncoderRunner.run start .. applyDeemphasis end (excludes wav load, mel, model load, save)",
         ]
         try JSONSerialization.data(withJSONObject: launchInfo, options: [.prettyPrinted, .sortedKeys]).write(to: launchURL)
@@ -234,8 +233,8 @@ enum RTFBenchRunner {
                 row["footprint_mb"] = format(FormalEvalRunner.footprintMB())
                 row["footprint_peak_mb"] = format(footprintPeakMB())
                 row["thermal_state"] = thermalName(ProcessInfo.processInfo.thermalState)
-                row["battery_level"] = String(format: "%.2f", UIDevice.current.batteryLevel)
-                row["battery_state"] = batteryName(UIDevice.current.batteryState)
+                row["battery_level"] = String(format: "%.2f", DeviceInfo.batteryLevel)
+                row["battery_state"] = DeviceInfo.batteryStateName
                 row["low_power_mode"] = ProcessInfo.processInfo.isLowPowerModeEnabled ? "1" : "0"
                 try appendCSV(url: iterURL, header: iterHeader, row: iterHeader.map({ row[$0] ?? "" }))
                 print("[RTF] \(config.label) \(position + 1)/\(config.names.count) \(name) \(phase)#\(rep) T=\(T) "
@@ -338,24 +337,6 @@ enum RTFBenchRunner {
         case .critical: return "critical"
         @unknown default: return "unknown"
         }
-    }
-
-    static func batteryName(_ state: UIDevice.BatteryState) -> String {
-        switch state {
-        case .unplugged: return "unplugged"
-        case .charging: return "charging"
-        case .full: return "full"
-        case .unknown: return "unknown"
-        @unknown default: return "unknown"
-        }
-    }
-
-    private static func hardwareModel() -> String {
-        var info = utsname()
-        uname(&info)
-        return withUnsafeBytes(of: &info.machine, { raw in
-            String(decoding: raw.prefix(while: { $0 != 0 }), as: UTF8.self)
-        })
     }
 
     enum RunError: LocalizedError {
