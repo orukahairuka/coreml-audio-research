@@ -9,6 +9,8 @@ final class AudioSynthesizer {
     private var hifigan: MLModel?
     private var loadedPrecision: ModelPrecision?
     private var loadedComputeUnits: MLComputeUnits?
+    /// 読み込み済みの Decoder の Compute Units（Encoder と別に指定できる）
+    private var loadedDecoderComputeUnits: MLComputeUnits?
     /// 読み込み済みの HiFi-GAN の Compute Units（Encoder・Decoder と別に指定できる）
     private var loadedHifiganComputeUnits: MLComputeUnits?
     private var loadedShapeMode: ShapeModeOption?
@@ -25,16 +27,21 @@ final class AudioSynthesizer {
     /// - Parameter shapeMode: HiFi-GAN の入力 shape バリアント。本番は `.fixed262` を推奨。
     ///                        shape 付きモデルを優先し、`range1` は legacy 命名にも対応する。
     /// - Parameter computeUnits: Encoder と Decoder（`hifiganComputeUnits` を省略したときは HiFi-GAN も）の Compute Units
+    /// - Parameter decoderComputeUnits: Decoder だけ別の Compute Units で読み込むときに指定する。
+    ///                                  省略時は `computeUnits` と同じ（従来の動作）
     /// - Parameter hifiganComputeUnits: HiFi-GAN だけ別の Compute Units で読み込むときに指定する。
     ///                                  省略時は `computeUnits` と同じ（従来の動作）
     func loadModels(
         precision: ModelPrecision,
         computeUnits: MLComputeUnits,
+        decoderComputeUnits: MLComputeUnits? = nil,
         hifiganComputeUnits: MLComputeUnits? = nil,
         shapeMode: ShapeModeOption
     ) throws {
+        let decUnits = decoderComputeUnits ?? computeUnits
         let hifiUnits = hifiganComputeUnits ?? computeUnits
         if loadedPrecision == precision && loadedComputeUnits == computeUnits
+            && loadedDecoderComputeUnits == decUnits
             && loadedHifiganComputeUnits == hifiUnits
             && loadedShapeMode == shapeMode
             && encoder != nil && decoder != nil && hifigan != nil {
@@ -61,11 +68,14 @@ final class AudioSynthesizer {
         let config = MLModelConfiguration()
         config.computeUnits = computeUnits
 
+        let decConfig = MLModelConfiguration()
+        decConfig.computeUnits = decUnits
+
         let hifiConfig = MLModelConfiguration()
         hifiConfig.computeUnits = hifiUnits
 
         let enc = try MLModel(contentsOf: encoderURL, configuration: config)
-        let dec = try MLModel(contentsOf: decoderURL, configuration: config)
+        let dec = try MLModel(contentsOf: decoderURL, configuration: decConfig)
         let hifi = try MLModel(contentsOf: hifiganURL, configuration: hifiConfig)
 
         encoder = enc
@@ -73,6 +83,7 @@ final class AudioSynthesizer {
         hifigan = hifi
         loadedPrecision = precision
         loadedComputeUnits = computeUnits
+        loadedDecoderComputeUnits = decUnits
         loadedHifiganComputeUnits = hifiUnits
         loadedShapeMode = shapeMode
         loadedEncoderName = encoderName
@@ -109,12 +120,18 @@ final class AudioSynthesizer {
     }
 
     /// 入力音声 URL から合成を実行し、SynthesisResult を返す
+    /// - Parameter decoderComputeUnit: Decoder を別の Compute Units で読み込んだときに指定する（記録と表示に使う）
+    /// - Parameter padDecoderInput: Decoder の入力を T フレームぶん確保して 0 で埋める（正式評価の `padT`）
+    /// - Parameter waveformPreprocess: メルを作る前の波形の前処理（正式評価は `.fullInput`）
     /// - Parameter onProgress: (statusMessage, progressFraction) を各ステップで呼ぶ
     func synthesize(
         inputURL: URL,
         precision: ModelPrecision,
         computeUnit: ComputeUnitOption,
+        decoderComputeUnit: ComputeUnitOption? = nil,
         hifiganComputeUnit: ComputeUnitOption? = nil,
+        padDecoderInput: Bool = false,
+        waveformPreprocess: AudioFeatureExtractor.WaveformPreprocess = .trimAndFade,
         optimizations: SynthesisOptimizations = .adopted,
         onProgress: @escaping @MainActor (String, Double) -> Void
     ) async throws -> SynthesisResult {
@@ -125,7 +142,9 @@ final class AudioSynthesizer {
         // 1. メルスペクトログラム抽出
         await MainActor.run { onProgress("特徴量抽出中...", 0.0) }
         let inputWaveform = try AudioFeatureExtractor.loadAudio(from: inputURL)
-        let melResult = try AudioFeatureExtractor.extractMelSpectrogram(from: inputURL, optimizations: optimizations)
+        let melResult = try AudioFeatureExtractor.extractMelSpectrogram(
+            from: inputURL, optimizations: optimizations, waveformPreprocess: waveformPreprocess
+        )
         let melData = melResult.mel
         let frameCount = melResult.frameCount
         let inputDisplayMel = try AudioFeatureExtractor.melSpectrogramForDisplay(from: inputURL)
@@ -191,7 +210,9 @@ final class AudioSynthesizer {
 
         // 3. Decoder (自己回帰ループ)
         await MainActor.run { onProgress("Decoder 実行中... (0/\(effectiveFrameCount))", 0.1) }
-        let decoderRunner = DecoderRunner(model: decoder, policy: transformerPolicy)
+        // padT: DecoderRunner の固定長の動作を、この入力の T で使う（FormalEvalRunner と同じ）
+        let decoderPolicy: TransformerInputPolicy = padDecoderInput ? .fixed(targetT: effectiveFrameCount) : transformerPolicy
+        let decoderRunner = DecoderRunner(model: decoder, policy: decoderPolicy)
         let (postnetOut, decoderStepStats, decoderTotalMs, _, _) = try await decoderRunner.run(
             memory: memory,
             frameCount: effectiveFrameCount,
@@ -315,6 +336,7 @@ final class AudioSynthesizer {
         return SynthesisResult(
             precision: precision,
             computeUnit: computeUnit,
+            decoderComputeUnit: decoderComputeUnit ?? computeUnit,
             hifiganComputeUnit: hifiganComputeUnit ?? computeUnit,
             inputWaveform: inputWaveform,
             outputWaveform: waveform,

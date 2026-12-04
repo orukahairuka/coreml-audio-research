@@ -43,6 +43,8 @@ enum ResponseBenchDriver {
     }
 
     private static func measure(config: ResponseBenchConfig, viewModel: SynthesisViewModel) async throws {
+        // 卒論の応答時間の計測は、精度・計算デバイス・shape を直接指定する（正式評価の A/B/C 構成は使わない）
+        viewModel.selectedPreset = .custom
         viewModel.selectedPrecision = config.precision
         viewModel.selectedComputeUnit = config.setting
         viewModel.selectedShapeMode = ThesisBenchConfig.shapeMode
