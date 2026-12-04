@@ -1,5 +1,4 @@
 import SwiftUI
-import UIKit
 
 /// 正式評価（FAD・RTF）用の一括合成モードで起動したときの画面
 ///
@@ -13,7 +12,7 @@ struct FormalEvalView: View {
             .font(.headline)
             .padding()
             .task({
-                UIApplication.shared.isIdleTimerDisabled = true
+                DeviceInfo.preventSleep(reason: "正式評価の一括合成")
                 let code = await FormalEvalRunner.runFromEnvironment()
                 message = "合成終了 (\(code))"
                 exit(code)

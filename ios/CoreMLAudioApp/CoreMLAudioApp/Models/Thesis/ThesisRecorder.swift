@@ -18,13 +18,9 @@ final class ThesisRecorder {
 
     // MARK: - 端末の情報
 
-    /// utsname の machine（例: `iPhone14,5`）。シミュレータでは `arm64` になる
+    /// 機種の識別子（例: `iPhone14,5`、Mac では `Mac16,6`）。シミュレータでは `arm64` になる
     static var deviceModel: String {
-        var info = utsname()
-        uname(&info)
-        let mirror = Mirror(reflecting: info.machine)
-        let bytes = mirror.children.compactMap({ $0.value as? Int8 }).prefix(while: { $0 != 0 })
-        return String(decoding: bytes.map({ UInt8(bitPattern: $0) }), as: UTF8.self)
+        DeviceInfo.hardwareModel()
     }
 
     /// iOS のバージョン（例: `27.0.1`）

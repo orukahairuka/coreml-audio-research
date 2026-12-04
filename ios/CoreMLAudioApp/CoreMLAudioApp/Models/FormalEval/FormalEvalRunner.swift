@@ -1,6 +1,5 @@
 import CoreML
 import Foundation
-import UIKit
 
 /// 正式評価（FAD・RTF）用の一括合成（設定は `FormalEvalConfig`）
 ///
@@ -77,7 +76,7 @@ enum FormalEvalRunner {
             }
         } else {
             let device: [String: Any] = [
-                "model": Self.hardwareModel(), "system": "\(UIDevice.current.systemName) \(UIDevice.current.systemVersion)",
+                "model": DeviceInfo.hardwareModel(), "system": DeviceInfo.systemDescription,
             ]
             let payload: [String: Any] = ["condition": condition, "device": device, "created_at": launchID]
             try JSONSerialization.data(withJSONObject: payload, options: [.prettyPrinted, .sortedKeys]).write(to: sessionURL)
@@ -331,14 +330,6 @@ enum FormalEvalRunner {
             })
         })
         return status == KERN_SUCCESS ? Double(info.phys_footprint) / 1_048_576 : -1
-    }
-
-    private static func hardwareModel() -> String {
-        var info = utsname()
-        uname(&info)
-        return withUnsafeBytes(of: &info.machine, { raw in
-            String(decoding: raw.prefix(while: { $0 != 0 }), as: UTF8.self)
-        })
     }
 
     enum RunError: LocalizedError {
