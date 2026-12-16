@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """卒論第4章の正式評価の図を、集計済みの CSV から作る（測定データは変更しない）。
 
-  figure4-rtf.png       入力のフレーム数と RTF（RTF = 1 と H200 の平均を線で示す）
+  figure4-rtf.png       入力のフレーム数と RTF（RTF = 1 を線で示す）
   figure4-fad-speaker.png  話者ごとと Whole の FAD（通常版と構成 A〜C）
   figure4-fad-diff.png  Whole の FAD の構成間の差と 95% 区間（参照音を単位とするブートストラップ法）
 
@@ -23,7 +23,6 @@ import matplotlib.pyplot as plt  # noqa: E402
 REPO = Path(__file__).resolve().parent.parent
 RTF_CSV = REPO / "metrics/rtf_official/rtf_official_20261123/summary/per_input_rtf.csv"
 FAD_DIR = REPO / "metrics/fad_official_fadtk/bootstrap_20261123"
-H200_RTF_MEAN = 0.317  # 開発者提供の値（summary/h200_comparison.csv）
 
 # 構成ごとの色と形。色だけに頼らないよう形も変える（白黒印刷でも区別できる）
 STYLE = {
@@ -64,8 +63,6 @@ def figure_rtf(out: Path) -> None:
         ax.set_ylim(bottom=0)
         ax.grid(color=GRID, lw=0.6)
         ax.tick_params(labelsize=8)
-    ax_bc.axhline(H200_RTF_MEAN, color=MUTED, lw=1.0, ls=":")
-    ax_bc.text(745, H200_RTF_MEAN, "H200（開発者）の平均 0.317", fontsize=8, color=MUTED, va="bottom", ha="right")
     ax_bc.legend(fontsize=8, frameon=False, loc="upper left", bbox_to_anchor=(0.0, 0.9))
     ax_a.set_ylabel("RTF（10回の平均）", fontsize=9)
     fig.tight_layout()
@@ -122,13 +119,19 @@ def figure_fad_diff(out: Path) -> None:
                 transform=ax.get_yaxis_transform())
     ax.axvline(0, color=MUTED, lw=1.0, ls="--")
     ax.axhline(2.5, color=GRID, lw=0.8)
+    # 2 つのグループに見出しを付ける（上 3 行：通常版との差、下 3 行：構成間の差）
+    ax.text(-2.55, n - 0.45, "通常版との差", fontsize=8, color=MUTED, va="center")
+    ax.text(-2.55, 2.32, "構成間の差", fontsize=8, color=MUTED, va="center")
+    ax.set_ylim(-0.6, n - 0.2)
     ax.set_yticks(range(n))
     ax.set_yticklabels([label for _, label in reversed(order)], fontsize=9)
     ax.set_xlim(-2.6, 1.4)
     ax.set_xticks([-2, -1, 0, 1])
     ax.set_xticklabels(["−2", "−1", "0", "+1"])
+    ax.set_xticks([-2.5, -1.5, -0.5, 0.5], minor=True)  # 0.5 刻みの補助線（ラベルなし）
     ax.set_xlabel("WholeのFADの差（負なら左の構成のほうが小さい）", fontsize=9)
-    ax.grid(axis="x", color=GRID, lw=0.6)
+    ax.grid(axis="x", which="major", color=GRID, lw=0.6)
+    ax.grid(axis="x", which="minor", color=GRID, lw=0.4, ls=":")
     ax.tick_params(labelsize=8)
     ax.text(1.03, n - 0.35, "差  [95%区間]", fontsize=8, color=MUTED, va="center", transform=ax.get_yaxis_transform())
     fig.tight_layout()
