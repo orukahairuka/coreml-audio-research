@@ -48,6 +48,35 @@ enum RTFBenchRunner {
         /// Decoder の 1 ステップを区間ごとに測る（`CMLA_RTF_PROFILE=1`、省略時は測らない）。
         /// 測るときは `iter_*.csv` の `dec_prof_*` 列と、ステップごとの `steps_<launch>.csv` を書く
         var profileDecoder = false
+        /// Decoder の入力長を固定して predict だけを測る調査（`CMLA_RTF_SHAPE_SWEEP`、省略時は通常の測定）
+        var shapeSweep: ShapeSweep?
+
+        /// 長さ 1〜`maxLength` を `order` の順に、各長さで初回 1 回 → ウォームアップ `warmups` 回 → 本測定 `repeats` 回。
+        /// そのあと、長さを毎回変える周回（grow と同じく呼ぶたびに形が変わる）を `cycles` 周
+        struct ShapeSweep {
+            /// `asc` / `desc` / `shuffle`
+            let order: String
+            let maxLength: Int
+            let cycles: Int
+            let seed: UInt64
+
+            func lengths() -> [Int] {
+                let ascending = Array(1...maxLength)
+                switch order {
+                case "desc": return ascending.reversed()
+                case "shuffle":
+                    // 再現できるように、種から決まる乱数で並べ替える
+                    var state = seed
+                    var result = ascending
+                    for i in stride(from: result.count - 1, to: 0, by: -1) {
+                        state = state &* 6364136223846793005 &+ 1442695040888963407
+                        result.swapAt(i, Int((state >> 33) % UInt64(i + 1)))
+                    }
+                    return result
+                default: return ascending
+                }
+            }
+        }
 
         static var isRequested: Bool { ProcessInfo.processInfo.environment["CMLA_RTF_BENCH"] == "1" }
 
@@ -91,6 +120,18 @@ enum RTFBenchRunner {
                 thermalWaitSeconds: Double(try int("CMLA_RTF_THERMAL_WAIT_S"))
             )
             config.profileDecoder = env["CMLA_RTF_PROFILE"] == "1"
+            if let order = env["CMLA_RTF_SHAPE_SWEEP"], !order.isEmpty {
+                guard ["asc", "desc", "shuffle"].contains(order) else {
+                    throw FormalEvalConfig.ConfigError.invalid("CMLA_RTF_SHAPE_SWEEP", order)
+                }
+                let maxLength = env["CMLA_RTF_SHAPE_MAX"].flatMap({ Int($0) }) ?? 40
+                guard maxLength > 0 else { throw FormalEvalConfig.ConfigError.invalid("CMLA_RTF_SHAPE_MAX", "\(maxLength)") }
+                config.shapeSweep = ShapeSweep(
+                    order: order, maxLength: maxLength,
+                    cycles: env["CMLA_RTF_SHAPE_CYCLES"].flatMap({ Int($0) }) ?? repeats,
+                    seed: env["CMLA_RTF_SHAPE_SEED"].flatMap({ UInt64($0) }) ?? 1
+                )
+            }
             return config
         }
 
@@ -199,6 +240,18 @@ enum RTFBenchRunner {
         try JSONSerialization.data(withJSONObject: launchInfo, options: [.prettyPrinted, .sortedKeys]).write(to: launchURL)
         print("[RTF] launch=\(config.launch) label=\(config.label) thermal=\(thermalName(thermalAtStart))→"
               + "\(thermalName(thermalAfterWait)) waited=\(Int(waitedSeconds))s load=\(loadMs)")
+
+        if let sweep = config.shapeSweep {
+            let (ok, errors) = try await runShapeSweep(config: config, sweep: sweep, encoder: encoder, decoder: decoder)
+            let done: [String: Any] = [
+                "finished_at": ISO8601DateFormatter().string(from: Date()), "timed_ok": ok, "errors": errors,
+                "thermal_state_at_end": thermalName(ProcessInfo.processInfo.thermalState),
+                "footprint_peak_mb": footprintPeakMB(),
+            ]
+            try JSONSerialization.data(withJSONObject: done, options: [.prettyPrinted, .sortedKeys])
+                .write(to: config.directory.appendingPathComponent("done_\(config.launch).json"))
+            return (ok, errors)
+        }
 
         // 3. 入力ごとに、ウォームアップ W 回 → 本測定 R 回
         var okCount = 0
@@ -335,6 +388,70 @@ enum RTFBenchRunner {
             throw FormalEvalRunner.RunError.unexpectedLength(T: T, samples: wave.count)
         }
         return stepPredictMs
+    }
+
+    // MARK: - Decoder の入力長を固定した計測
+
+    static let shapeHeader = [
+        "launch", "label", "order", "input", "seq", "phase", "length", "rep", "predict_ms", "thermal_state",
+    ]
+
+    /// 最初の入力の Encoder 出力を固定し、Decoder の入力長 L ごとに predict だけを繰り返し測る。
+    /// L フレームの入力は、無音の 1 フレームのあとに入力メルの先頭 L−1 フレームを並べたもの（自己回帰の出力は使わない。
+    /// Decoder を一度も呼ばないうちに初回の時間を測るため）。結果は `shape_<launch>.csv` に、計測がすべて終わってから書く
+    @MainActor
+    private static func runShapeSweep(
+        config: Config, sweep: Config.ShapeSweep, encoder: MLModel, decoder: MLModel
+    ) async throws -> (ok: Int, errors: Int) {
+        let nMels = AudioFeatureExtractor.nMels
+        guard let name = config.names.first else { throw FormalEvalConfig.ConfigError.missing("CMLA_RTF_NAMES") }
+        let samples = try AudioFeatureExtractor.loadAudio(from: config.inputDirectory.appendingPathComponent("\(name).wav"))
+        let front = AudioFeatureExtractor.extractMelSpectrogram(
+            fromSamples: samples, waveformPreprocess: FormalEvalConfig.waveformPreprocess
+        )
+        let T = front.frameCount
+        guard T >= sweep.maxLength - 1 else { throw FormalEvalRunner.RunError.unexpectedLength(T: T, samples: samples.count) }
+        let (memory, encMs, _) = try await EncoderRunner(model: encoder, policy: FormalEvalConfig.shapeMode.transformerInputPolicy)
+            .run(mel: front.mel, frameCount: T, nMels: nMels)
+        let frames = [Float](repeating: 0, count: nMels) + Array(front.mel.prefix((sweep.maxLength - 1) * nMels))
+
+        let lengths = sweep.lengths()
+        var calls: [DecoderShapeSweeper.Call] = []
+        for length in lengths {
+            calls.append(.init(phase: "first", length: length, rep: 0))
+            calls += (0..<config.warmups).map({ DecoderShapeSweeper.Call(phase: "warmup", length: length, rep: $0) })
+            calls += (0..<config.repeats).map({ DecoderShapeSweeper.Call(phase: "timed", length: length, rep: $0) })
+        }
+        for cycle in 0..<sweep.cycles {
+            calls += lengths.map({ DecoderShapeSweeper.Call(phase: "cycle", length: $0, rep: cycle) })
+        }
+        let sweeper = try DecoderShapeSweeper(
+            model: decoder, memory: memory, frames: frames, lengths: lengths, nMels: nMels
+        )
+        let footprintBefore = FormalEvalRunner.footprintMB()
+        let t0 = CFAbsoluteTimeGetCurrent()
+        let results = try await sweeper.measure(calls: calls)
+        let totalSec = CFAbsoluteTimeGetCurrent() - t0
+
+        let url = config.directory.appendingPathComponent("shape_\(config.launch).csv")
+        var text = shapeHeader.joined(separator: ",") + "\n"
+        for (seq, sample) in results.enumerated() {
+            let values = [config.launch, config.label, sweep.order, name, "\(seq)", sample.call.phase, "\(sample.call.length)",
+                          "\(sample.call.rep)", format(sample.predictMs), thermalName(sample.thermal)]
+            text += values.map(FormalEvalRunner.escape).joined(separator: ",") + "\n"
+        }
+        try text.write(to: url, atomically: true, encoding: .utf8)
+        let info: [String: Any] = [
+            "input": name, "T": T, "order": sweep.order, "lengths": lengths, "max_length": sweep.maxLength,
+            "warmups_per_length": config.warmups, "repeats_per_length": config.repeats, "cycles": sweep.cycles,
+            "seed": sweep.seed, "encoder_predict_ms": encMs, "calls": results.count, "sweep_seconds": totalSec,
+            "footprint_before_mb": footprintBefore, "footprint_after_mb": FormalEvalRunner.footprintMB(),
+            "decoder_input": "frame 0 = zeros, frames 1..L-1 = input mel frames 0..L-2 (teacher forcing, no autoregression)",
+        ]
+        try JSONSerialization.data(withJSONObject: info, options: [.prettyPrinted, .sortedKeys])
+            .write(to: config.directory.appendingPathComponent("shape_\(config.launch).json"))
+        print("[RTF] shape sweep \(sweep.order) calls=\(results.count) \(String(format: "%.1f", totalSec))s")
+        return (results.count, calls.count - results.count)
     }
 
     // MARK: - 補助
