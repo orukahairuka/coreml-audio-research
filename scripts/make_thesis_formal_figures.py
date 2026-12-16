@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """卒論第4章の正式評価の図を、集計済みの CSV から作る（測定データは変更しない）。
 
-  figure4-rtf.png       入力のフレーム数と RTF（RTF = 1 と H200 の平均を線で示す）
+  figure4-rtf.png       入力のフレーム数と RTF（RTF = 1 を線で示す）
   figure4-fad-speaker.png  話者ごとと Whole の FAD（通常版と構成 A〜C）
   figure4-fad-diff.png  Whole の FAD の構成間の差と 95% 区間（参照音を単位とするブートストラップ法）
 
@@ -23,7 +23,6 @@ import matplotlib.pyplot as plt  # noqa: E402
 REPO = Path(__file__).resolve().parent.parent
 RTF_CSV = REPO / "metrics/rtf_official/rtf_official_20261123/summary/per_input_rtf.csv"
 FAD_DIR = REPO / "metrics/fad_official_fadtk/bootstrap_20261123"
-H200_RTF_MEAN = 0.317  # 開発者提供の値（summary/h200_comparison.csv）
 
 # 構成ごとの色と形。色だけに頼らないよう形も変える（白黒印刷でも区別できる）
 STYLE = {
@@ -64,8 +63,6 @@ def figure_rtf(out: Path) -> None:
         ax.set_ylim(bottom=0)
         ax.grid(color=GRID, lw=0.6)
         ax.tick_params(labelsize=8)
-    ax_bc.axhline(H200_RTF_MEAN, color=MUTED, lw=1.0, ls=":")
-    ax_bc.text(745, H200_RTF_MEAN, "H200（開発者）の平均 0.317", fontsize=8, color=MUTED, va="bottom", ha="right")
     ax_bc.legend(fontsize=8, frameon=False, loc="upper left", bbox_to_anchor=(0.0, 0.9))
     ax_a.set_ylabel("RTF（10回の平均）", fontsize=9)
     fig.tight_layout()
