@@ -45,6 +45,9 @@ enum RTFBenchRunner {
         let warmups: Int
         let repeats: Int
         let thermalWaitSeconds: Double
+        /// Decoder の 1 ステップを区間ごとに測る（`CMLA_RTF_PROFILE=1`、省略時は測らない）。
+        /// 測るときは `iter_*.csv` の `dec_prof_*` 列と、ステップごとの `steps_<launch>.csv` を書く
+        var profileDecoder = false
 
         static var isRequested: Bool { ProcessInfo.processInfo.environment["CMLA_RTF_BENCH"] == "1" }
 
@@ -81,12 +84,14 @@ enum RTFBenchRunner {
             let names = try value("CMLA_RTF_NAMES").split(separator: ",").map({ $0.trimmingCharacters(in: .whitespaces) })
             let repeats = try int("CMLA_RTF_REPEATS")
             guard repeats > 0 else { throw FormalEvalConfig.ConfigError.invalid("CMLA_RTF_REPEATS", "0") }
-            return Config(
+            var config = Config(
                 study: try safe("CMLA_RTF_STUDY"), launch: try safe("CMLA_RTF_LAUNCH"), label: try safe("CMLA_RTF_LABEL"),
                 precision: precision, units: units, padDecoderInput: decInput == "padT", speaker: try safe("CMLA_RTF_SPEAKER"),
                 names: names, warmups: try int("CMLA_RTF_WARMUPS"), repeats: repeats,
                 thermalWaitSeconds: Double(try int("CMLA_RTF_THERMAL_WAIT_S"))
             )
+            config.profileDecoder = env["CMLA_RTF_PROFILE"] == "1"
+            return config
         }
 
         var directory: URL {
@@ -103,7 +108,23 @@ enum RTFBenchRunner {
         "encoder_predict_ms", "decoder_predict_ms", "hifigan_predict_ms", "output_samples", "audio_sec", "rtf",
         "wave_nonfinite", "wave_rms", "wave_peak", "footprint_mb", "footprint_peak_mb", "thermal_state",
         "battery_level", "battery_state", "low_power_mode", "status", "error",
+        // CMLA_RTF_PROFILE=1 のときだけ埋まる。Decoder の全ステップの合計 (ms) を 3 区間にまとめたもの
+        "dec_prof_prepare_ms", "dec_prof_predict_ms", "dec_prof_after_ms", "dec_prof_span_ms",
     ]
+
+    /// Decoder の区間（`ProfileStage`）を 3 つにまとめる
+    /// - prepare: 入力テンソルの準備（配列の確保・0 埋め・書き込み・検査、pos、FeatureProvider）
+    /// - predict: Core ML の prediction 呼び出し
+    /// - after: 出力の取得と次の入力への反映（出力の取り出し、次フレームの読み出し、進捗通知）
+    static let decoderSegments: [(name: String, stages: [String])] = [
+        ("prepare", [ProfileStage.decInputAlloc, ProfileStage.decInputFill, ProfileStage.decInputValidate,
+                     ProfileStage.decPosFill, ProfileStage.decFeatureProvider]),
+        ("predict", [ProfileStage.decPredict]),
+        ("after", [ProfileStage.decOutputExtract, ProfileStage.decStepStats, ProfileStage.decAutoregressRead,
+                   ProfileStage.decProgressYield]),
+    ]
+
+    static let stepsHeader = ["launch", "label", "input", "T", "phase", "rep", "step", "predict_ms"]
 
     @MainActor
     static func runFromEnvironment() async -> Int32 {
@@ -219,10 +240,18 @@ enum RTFBenchRunner {
                 row["started_at"] = ISO8601DateFormatter().string(from: Date())
                 globalIter += 1
                 do {
-                    try await measureOnce(
+                    let stepPredictMs = try await measureOnce(
                         mel: mel, T: T, encoder: encoder, decoder: decoder, hifigan: hifigan,
-                        padDecoderInput: config.padDecoderInput, row: &row
+                        padDecoderInput: config.padDecoderInput, profileDecoder: config.profileDecoder, row: &row
                     )
+                    if config.profileDecoder {
+                        // ステップごとの predict 時間（合成が終わってから書くので、時間には入らない）
+                        let stepsURL = config.directory.appendingPathComponent("steps_\(config.launch).csv")
+                        for (step, ms) in stepPredictMs.enumerated() {
+                            let values = [config.launch, config.label, name, "\(T)", phase, "\(rep)", "\(step)", format(ms)]
+                            try appendCSV(url: stepsURL, header: stepsHeader, row: values)
+                        }
+                    }
                     row["status"] = "ok"
                     if phase == "timed" { okCount += 1 }
                 } catch {
@@ -254,10 +283,12 @@ enum RTFBenchRunner {
     }
 
     /// 1 回合成して時間を測る。経路は `FormalEvalRunner.synthesize` の推論・後処理部分と同じ（保存はしない）
+    /// - Returns: Decoder のステップごとの predict 時間 (ms)
+    @discardableResult
     private static func measureOnce(
         mel: [Float], T: Int, encoder: MLModel, decoder: MLModel, hifigan: MLModel, padDecoderInput: Bool,
-        row: inout [String: String]
-    ) async throws {
+        profileDecoder: Bool, row: inout [String: String]
+    ) async throws -> [Double] {
         let nMels = AudioFeatureExtractor.nMels
         let policy = FormalEvalConfig.shapeMode.transformerInputPolicy
         let decoderPolicy: TransformerInputPolicy = padDecoderInput ? .fixed(targetT: T) : policy
@@ -266,8 +297,10 @@ enum RTFBenchRunner {
         let (memory, encMs, _) = try await EncoderRunner(model: encoder, policy: policy)
             .run(mel: mel, frameCount: T, nMels: nMels)
         let t1 = CFAbsoluteTimeGetCurrent()
-        let (postnet, _, decMs, _, _) = try await DecoderRunner(model: decoder, policy: decoderPolicy)
-            .run(memory: memory, frameCount: T, nMels: nMels, onStep: { _ in }, collectStepStats: false)
+        let profiler: StageProfiler? = profileDecoder ? StageProfiler() : nil
+        profiler?.start(at: t1)
+        let (postnet, _, decMs, stepPredictMs, _) = try await DecoderRunner(model: decoder, policy: decoderPolicy)
+            .run(memory: memory, frameCount: T, nMels: nMels, onStep: { _ in }, profiler: profiler, collectStepStats: false)
         let t2 = CFAbsoluteTimeGetCurrent()
         let vocoder = try await VocoderRunner(model: hifigan, policy: FormalEvalConfig.shapeMode.inputPolicy)
             .run(postnetOut: postnet, totalFrames: T, nMels: nMels)
@@ -292,9 +325,16 @@ enum RTFBenchRunner {
         row["wave_nonfinite"] = "\(wave.filter({ !$0.isFinite }).count)"
         row["wave_rms"] = String(format: "%.8f", (wave.reduce(0, { $0 + Double($1) * Double($1) }) / Double(max(wave.count, 1))).squareRoot())
         row["wave_peak"] = String(format: "%.8f", Double(wave.map({ abs($0) }).max() ?? 0))
+        if let profiler {
+            for segment in decoderSegments {
+                row["dec_prof_\(segment.name)_ms"] = format(segment.stages.reduce(0, { $0 + profiler.ms($1) }))
+            }
+            row["dec_prof_span_ms"] = format(profiler.spanMs)
+        }
         guard postnet.shape[1].intValue == T, wave.count == T * 256 else {
             throw FormalEvalRunner.RunError.unexpectedLength(T: T, samples: wave.count)
         }
+        return stepPredictMs
     }
 
     // MARK: - 補助
