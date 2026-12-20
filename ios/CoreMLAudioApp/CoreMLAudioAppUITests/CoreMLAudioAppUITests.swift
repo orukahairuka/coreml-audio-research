@@ -165,19 +165,14 @@ final class CoreMLAudioAppUITests: XCTestCase {
         }
     }
 
-    /// メイン画面の構成 A / B / C（正式評価と同じ設定）で、サンプル音声の合成と再生が最後まで通ることを確かめる
+    /// メイン画面の構成 A / B / C / B-padT-cpuAndGPU（卒論の評価と同じ設定）で、サンプル音声の合成と再生が最後まで通ることを確かめる
     @MainActor
     func testPresetsSynthesizeAndPlay() throws {
         let app = XCUIApplication()
         app.launch()
-        for preset in ["A", "B", "C"] {
+        for preset in ["A", "B", "C", "BpadTcpuAndGPU"] {
             try XCTContext.runActivity(named: "構成 \(preset)") { _ in
-                let option = app.buttons["preset.\(preset)"]
-                guard option.waitForExistence(timeout: 5) else {
-                    throw UITestError.elementNotFound("preset.\(preset)")
-                }
-                try waitUntilEnabled(option, name: "preset.\(preset)")
-                option.tap()
+                try selectPreset(app, preset)
                 try runSynthesisAndWait(app)
                 XCTAssertFalse(app.staticTexts["errorMessage"].exists,
                                "エラー表示: \(app.staticTexts["errorMessage"].label)")
@@ -202,12 +197,23 @@ final class CoreMLAudioAppUITests: XCTestCase {
     /// 構成 Picker で「カスタム」を選ぶ（精度・計算デバイスの Picker はカスタムのときだけ表示される）
     @MainActor
     private func selectCustomPreset(_ app: XCUIApplication) throws {
-        let option = app.buttons["preset.custom"]
-        guard option.waitForExistence(timeout: 5) else {
-            throw UITestError.elementNotFound("preset.custom")
+        try selectPreset(app, "custom")
+    }
+
+    /// 構成 Picker (menu) を開いて選択。identifier は `SynthesisPreset.identifier`
+    @MainActor
+    private func selectPreset(_ app: XCUIApplication, _ identifier: String) throws {
+        let picker = app.buttons["presetPicker"]
+        guard picker.waitForExistence(timeout: 5) else {
+            throw UITestError.elementNotFound("presetPicker")
         }
-        try waitUntilEnabled(option, name: "preset.custom")
-        if !option.isSelected { option.tap() }
+        try waitUntilEnabled(picker, name: "presetPicker")
+        picker.tap()
+        let option = app.buttons["preset.\(identifier)"]
+        guard option.waitForExistence(timeout: 5) else {
+            throw UITestError.elementNotFound("preset.\(identifier)")
+        }
+        option.tap()
     }
 
     /// 精度 Picker (segmented) から選択
