@@ -177,7 +177,8 @@ private struct PresetSection: View {
                             .accessibilityIdentifier("preset.\(preset.identifier)")
                     }
                 }
-                .pickerStyle(.segmented)
+                // 5 つの名前が segmented に収まらないので menu にする
+                .pickerStyle(.menu)
                 .labelsHidden()
                 .disabled(viewModel.isProcessing)
                 .accessibilityIdentifier("presetPicker")
